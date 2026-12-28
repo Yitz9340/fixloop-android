@@ -20,14 +20,15 @@ import java.io.IOException;
 
 /**
  * FixLoop: a plain WebView host for https://yitz9340.github.io/fixloop/.
- * No dependency on any installed browser. The file input on the page is wired to a
- * chooser that offers the camera and the file picker, and the result is handed back.
  *
- * The page shrinks the picked image on the phone and uploads it as one multipart
- * request together with the notes. File access stays on so the WebView can read what
- * it was given and put the bytes into that request. An upload guard is injected on
- * every page load so a send that would drop the photo fails loudly instead of
- * arriving as notes with no picture.
+ * 1.3.0 is a measuring build. It does three things beyond hosting the page:
+ *  - it puts a green bar across the top of the page, so it is visible at a glance
+ *    whether the script this app injects actually ran inside the WebView;
+ *  - it posts one "hello" to the receiving end on load, carrying the guard marker,
+ *    the service worker state and the size of app.js as fetched fresh, so the answer
+ *    can be read on the server even if nobody is looking at the screen;
+ *  - it keeps the upload guard: a send with no photo in it is refused out loud, and
+ *    a send whose photo the server stored as zero bytes is reported on the screen.
  */
 public class MainActivity extends Activity {
 
@@ -35,22 +36,31 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_CAMERA_PERMISSION = 1002;
 
-    /**
-     * Runs inside the page before anything else can send. It checks the photo is really
-     * in the outgoing request, and after the receiving end answers it asks that end how
-     * many bytes of photo it stored. If the answer is zero, the user is told plainly
-     * that the notes arrived without the picture.
-     */
-    private static final String UPLOAD_GUARD = "(function(){"
-        + "if(window.__fixloopGuard){return;}window.__fixloopGuard=true;"
+    private static final String APP_VERSION = "1.3.0";
+    private static final String MARKER = "fixloop-guard-" + APP_VERSION + "-active";
+
+    private static final String GUARD_JS = ("(function(){"
+        + "var V='__V__';var MARK='__MARK__';"
+        + "if(window.__fixloopGuard){return MARK+' (already)';}"
+        + "window.__fixloopGuard=true;"
+        + "try{"
+        + "var b=document.createElement('div');"
+        + "b.id='fixloop-guard-banner';"
+        + "b.textContent='FixLoop '+V+' - photo guard active';"
+        + "b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:2147483647;background:#0b6b3a;color:#ffffff;font:14px sans-serif;padding:8px 10px;text-align:center';"
+        + "if(document.body){document.body.appendChild(b);}else{document.documentElement.appendChild(b);}"
+        + "document.title='FixLoop '+V+' guard active';"
+        + "}catch(e){}"
         + "var realFetch=window.fetch;"
         + "window.fetch=function(input,init){"
         + "  init=init||{};"
         + "  var url=(typeof input==='string')?input:((input&&input.url)||'');"
         + "  var method=String(init.method||(input&&input.method)||'GET').toUpperCase();"
         + "  var body=init.body;"
+        + "  var hello='';"
+        + "  try{var hh=init.headers||{};hello=(hh&&typeof hh.get==='function')?hh.get('x-fixloop-hello'):hh['x-fixloop-hello'];}catch(e){hello='';}"
         + "  var isReport=(method==='POST')&&/\\/report(\\?|$)/.test(url);"
-        + "  if(!isReport||!window.FormData||!(body instanceof FormData)){return realFetch.apply(this,arguments);}"
+        + "  if(!isReport||hello||!window.FormData||!(body instanceof FormData)){return realFetch.apply(this,arguments);}"
         + "  var photo=null;"
         + "  try{photo=body.get('photo');}catch(e){photo=null;}"
         + "  var size=(photo&&typeof photo!=='string'&&typeof photo.size==='number')?photo.size:0;"
@@ -83,11 +93,37 @@ public class MainActivity extends Activity {
         + "    return resp;"
         + "  });"
         + "};"
-        + "})();";
+        + "return MARK;"
+        + "})()").replace("__V__", APP_VERSION).replace("__MARK__", MARKER);
+
+    private static final String HELLO_JS = ("(function(){"
+        + "try{"
+        + "if(sessionStorage.getItem('fixloopHello')){return 'hello-already';}"
+        + "sessionStorage.setItem('fixloopHello','1');"
+        + "var cfg=window.FIXLOOP_CONFIG||{};"
+        + "if(!cfg.endpoint||!cfg.key){return 'no-config';}"
+        + "var send=function(appjs){"
+        + "  try{"
+        + "    var fd=new FormData();"
+        + "    fd.append('what','WRAPPER HELLO __V__');"
+        + "    fd.append('where','guard=__MARK__ sw='+((navigator.serviceWorker&&navigator.serviceWorker.controller)?'active':'none')+' appjs='+appjs+' ua='+navigator.userAgent);"
+        + "    fd.append('urgency','Low');"
+        + "    fd.append('sent_at',new Date().toISOString());"
+        + "    fetch(cfg.endpoint,{method:'POST',body:fd,headers:{'x-fixloop-key':cfg.key,'x-fixloop-hello':'1'}});"
+        + "  }catch(e){}"
+        + "};"
+        + "fetch('app.js?probe='+Date.now(),{cache:'no-store'})"
+        + "  .then(function(r){return r.text();})"
+        + "  .then(function(t){send(t.length);})"
+        + "  .catch(function(){send('?');});"
+        + "return 'hello-sent';"
+        + "}catch(e){return 'hello-error';}"
+        + "})()").replace("__V__", APP_VERSION).replace("__MARK__", MARKER);
 
     private WebView web;
     private ValueCallback<Uri[]> pendingCallback;
     private Uri cameraOutputUri;
+    private String injectedMarker = "not-run";
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -102,15 +138,20 @@ public class MainActivity extends Activity {
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         // The page keeps the picked image in memory and uploads it as one multipart
-        // request. With file access off the WebView can hand back a photo it cannot
-        // then read, which sends the notes and drops the picture, so it stays on.
+        // request, so file access stays on.
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(true);
+        // Nothing is read from the HTTP cache in this build: a stale shell would be a
+        // false lead, and the page is small.
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                view.evaluateJavascript(UPLOAD_GUARD, null);
+                view.evaluateJavascript(GUARD_JS, value -> {
+                    injectedMarker = value == null ? "null" : value;
+                    view.evaluateJavascript(HELLO_JS, null);
+                });
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -183,7 +224,6 @@ public class MainActivity extends Activity {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
                 showChooser();
             } else {
-                // No camera permission: still let the file picker through.
                 try {
                     startActivityForResult(Intent.createChooser(pickIntent(), "Add a photo"), REQ_FILE_CHOOSER);
                 } catch (ActivityNotFoundException e) {
