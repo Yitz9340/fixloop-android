@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
 }
@@ -20,7 +22,7 @@ android {
             if (!keystoreBase64.isNullOrBlank()) {
                 val keystoreFile = layout.buildDirectory.file("signing/release.jks").get().asFile
                 keystoreFile.parentFile.mkdirs()
-                keystoreFile.writeBytes(java.util.Base64.getMimeDecoder().decode(keystoreBase64))
+                keystoreFile.writeBytes(Base64.getMimeDecoder().decode(keystoreBase64))
                 storeFile = keystoreFile
                 storePassword = System.getenv("SIGNING_STORE_PASSWORD")
                 keyAlias = System.getenv("SIGNING_KEY_ALIAS")
